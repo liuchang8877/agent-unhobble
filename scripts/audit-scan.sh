@@ -99,7 +99,7 @@ KEEP_SECURITY_RE = re.compile(
     re.I,
 )
 KEEP_PLATFORM_RE = re.compile(
-    r'(禁止\s*SVG|PNG/JPG|肉眼|截图核对|微信公众|rate limit|max_results|HTTP\s*200|'
+    r'(禁止\s*SVG|PNG|JPG|截图|肉眼|微信公众|rate limit|max_results|HTTP\s*200|'
     r'encoding|utf-8|timeout|schema|验证|校验)',
     re.I,
 )
@@ -297,6 +297,16 @@ prompt_files, code_files, skipped_secrets = discover_files(target_root)
 findings = []
 keep_items = []
 total_prompt_lines = 0
+blame_cache = {}
+
+
+def lookup_blame(rel: str, lineno: int) -> str:
+    if not git_available:
+        return "no-git"
+    if rel not in blame_cache:
+        blame_cache[rel] = get_blame_map(target_root, rel)
+    return blame_cache[rel].get(lineno, "uncommitted")
+
 
 for rel, full in prompt_files:
     try:
@@ -304,7 +314,6 @@ for rel, full in prompt_files:
     except OSError:
         continue
     total_prompt_lines += len(lines)
-    blame = get_blame_map(target_root, rel) if git_available else {}
     in_code_block = False
 
     for lineno, raw in enumerate(lines, start=1):
@@ -314,8 +323,6 @@ for rel, full in prompt_files:
             continue
         if not stripped or in_code_block:
             continue
-
-        prov = blame.get(lineno, "uncommitted" if git_available else "no-git")
 
         # Check stale home-relative local paths
         for m in PATH_REF_RE.finditer(raw):
@@ -333,13 +340,15 @@ for rel, full in prompt_files:
                     "pattern": "STALE_PATH",
                     "confidence": "High",
                     "card": "① 直接拆 / 修正事实",
-                    "provenance": prov,
+                    "provenance": lookup_blame(rel, lineno),
                     "snippet": stripped[:110],
                     "reason": f"引用路径 {ref} 在本机不存在，继续保留会向模型喂入过期环境事实。",
                 })
 
         # Check prompt anti-patterns
         for pat_name, conf, card, rx, reason in RULES_PROMPT:
+            if pat_name == "PRESSURE_LANGUAGE" and stripped.startswith("|"):
+                continue
             if rx.search(raw):
                 if pat_name == "PRESSURE_LANGUAGE":
                     if KEEP_SECURITY_RE.search(raw):
@@ -363,7 +372,7 @@ for rel, full in prompt_files:
                     "pattern": pat_name,
                     "confidence": conf,
                     "card": card,
-                    "provenance": prov,
+                    "provenance": lookup_blame(rel, lineno),
                     "snippet": stripped[:110],
                     "reason": reason,
                 })
@@ -377,12 +386,10 @@ for rel, full in code_files:
         lines = open(full, encoding="utf-8", errors="ignore").read().splitlines()
     except OSError:
         continue
-    blame = get_blame_map(target_root, rel) if git_available else {}
     for lineno, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         if not stripped or stripped.startswith(("#", "//", "/*", "*")):
             continue
-        prov = blame.get(lineno, "uncommitted" if git_available else "no-git")
         for pat_name, conf, card, rx, reason in RULES_CODE:
             if rx.search(raw):
                 findings.append({
@@ -390,7 +397,7 @@ for rel, full in code_files:
                     "pattern": pat_name,
                     "confidence": conf,
                     "card": card,
-                    "provenance": prov,
+                    "provenance": lookup_blame(rel, lineno),
                     "snippet": stripped[:110],
                     "reason": reason,
                 })
